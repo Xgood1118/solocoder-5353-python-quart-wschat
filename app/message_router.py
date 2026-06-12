@@ -26,21 +26,30 @@ class MessageRouter:
         mentioned_user_ids: List[str] = []
         at_all = False
         auth = get_auth_service()
-        matches = AT_PATTERN.findall(content)
+        try:
+            matches = AT_PATTERN.findall(content)
+        except Exception:
+            matches = []
         for name in matches:
             if name == "all":
                 at_all = True
                 continue
-            for uid in room.member_ids:
-                user = auth.get_user(uid)
-                if user and user.nickname == name:
+            try:
+                for uid in room.member_ids:
+                    user = auth.get_user(uid)
+                    if user and user.nickname == name:
+                        if uid not in mentioned_user_ids:
+                            mentioned_user_ids.append(uid)
+                        break
+            except Exception:
+                continue
+        if at_all:
+            try:
+                for uid in room.member_ids:
                     if uid not in mentioned_user_ids:
                         mentioned_user_ids.append(uid)
-                    break
-        if at_all:
-            for uid in room.member_ids:
-                if uid not in mentioned_user_ids:
-                    mentioned_user_ids.append(uid)
+            except Exception:
+                pass
         return mentioned_user_ids, at_all
 
     def add_mention(self, user_id: str, room_id: str, message_id: str):
@@ -100,56 +109,62 @@ class MessageRouter:
     async def handle_send_message(
         self, user_id: str, room_id: str, content: str
     ) -> Tuple[Optional[Message], Optional[str]]:
-        rs = get_room_state()
-        room = rs.get_room(room_id)
-        if not room:
-            return None, "房间不存在"
-        if not rs.check_member(room_id, user_id):
-            return None, "你不是该房间成员"
-        if room.archived:
-            return None, "房间已归档"
+        try:
+            rs = get_room_state()
+            room = rs.get_room(room_id)
+            if not room:
+                return None, "房间不存在"
+            if not rs.check_member(room_id, user_id):
+                return None, "你不是该房间成员"
+            if room.archived:
+                return None, "房间已归档"
 
-        censor = get_censor_service()
-        clean_content = censor.check(content)
+            censor = get_censor_service()
+            clean_content = censor.check(content)
 
-        mentioned_ids, at_all = self._extract_mentions(clean_content, room)
-        has_mention = len(mentioned_ids) > 0 or at_all
+            mentioned_ids, at_all = self._extract_mentions(clean_content, room)
+            has_mention = len(mentioned_ids) > 0 or at_all
 
-        msg_type = MessageType.AT_MENTION if has_mention else MessageType.NORMAL
+            msg_type = MessageType.AT_MENTION if has_mention else MessageType.NORMAL
 
-        msg = Message(
-            id=next_id(),
-            room_id=room_id,
-            sender_id=user_id,
-            content=clean_content,
-            type=msg_type,
-            mentioned_user_ids=mentioned_ids,
-        )
+            msg = Message(
+                id=next_id(),
+                room_id=room_id,
+                sender_id=user_id,
+                content=clean_content,
+                type=msg_type,
+                mentioned_user_ids=mentioned_ids,
+            )
 
-        await get_history_store().append(room_id, msg)
+            await get_history_store().append(room_id, msg)
 
-        cm = get_connection_manager()
-        await cm.broadcast_to_users(
-            list(room.member_ids),
-            {"type": "new_message", "message": msg.to_dict()},
-            exclude={user_id},
-        )
+            cm = get_connection_manager()
+            await cm.broadcast_to_users(
+                list(room.member_ids),
+                {"type": "new_message", "message": msg.to_dict()},
+                exclude={user_id},
+            )
 
-        if has_mention:
-            for uid in mentioned_ids:
-                if uid == user_id:
-                    continue
-                self.add_mention(uid, room_id, msg.id)
-                await cm.send_to_user(
-                    uid,
-                    {
-                        "type": "mention_notification",
-                        "room_id": room_id,
-                        "message_id": msg.id,
-                    },
-                )
+            if has_mention:
+                for uid in mentioned_ids:
+                    if uid == user_id:
+                        continue
+                    try:
+                        self.add_mention(uid, room_id, msg.id)
+                        await cm.send_to_user(
+                            uid,
+                            {
+                                "type": "mention_notification",
+                                "room_id": room_id,
+                                "message_id": msg.id,
+                            },
+                        )
+                    except Exception:
+                        continue
 
-        return msg, None
+            return msg, None
+        except Exception as e:
+            return None, f"发送失败: {str(e)}"
 
     async def handle_user_join_room(self, user_id: str, room_id: str) -> Tuple[bool, str]:
         rs = get_room_state()

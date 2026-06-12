@@ -17,6 +17,10 @@ class CensorService:
 
     def reload(self):
         words = []
+        os.makedirs(os.path.dirname(CENSOR_FILE), exist_ok=True)
+        if not os.path.exists(CENSOR_FILE):
+            with open(CENSOR_FILE, "w", encoding="utf-8") as f:
+                f.write("敏感词\n违禁词\n")
         if os.path.exists(CENSOR_FILE):
             with open(CENSOR_FILE, "r", encoding="utf-8") as f:
                 for line in f:

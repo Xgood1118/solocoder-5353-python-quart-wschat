@@ -35,6 +35,7 @@ def _reset_singletons(monkeypatch):
     monkeypatch.setattr(_rs_mod, "ROOMS_FILE", os.path.join(TEST_DATA_DIR, "rooms.json"))
     monkeypatch.setattr(_hs_mod, "MESSAGES_DIR", os.path.join(TEST_DATA_DIR, "messages"))
     monkeypatch.setattr(_censor_mod, "CENSOR_FILE", os.path.join(TEST_DATA_DIR, "censor_words.txt"))
+    monkeypatch.setattr(_auth_mod, "USERS_FILE", os.path.join(TEST_DATA_DIR, "users.json"))
 
     censor_path = os.path.join(TEST_DATA_DIR, "censor_words.txt")
     with open(censor_path, "w", encoding="utf-8") as f:
@@ -90,21 +91,36 @@ def conn_manager():
 
 
 @pytest.mark.asyncio
-async def test_send_message_success(auth, room_state, history_store, message_router):
-    uid1 = "user1"
-    uid2 = "user2"
-    auth.get_or_create_user(uid1, nickname="用户1")
-    auth.get_or_create_user(uid2, nickname="用户2")
+async def test_login_password(auth):
+    token1 = await auth.login("alice", "password123")
+    assert token1 is not None
 
-    room, err = room_state.create_room("测试房间", RoomType.PUBLIC, uid1, [uid1, uid2])
+    token2 = await auth.login("alice", "wrongpass")
+    assert token2 is None
+
+    token3 = await auth.login("alice", "password123")
+    assert token3 is not None
+
+    token4 = await auth.login("bob", "newpass")
+    assert token4 is not None
+
+
+@pytest.mark.asyncio
+async def test_send_message_success(auth, room_state, history_store, message_router):
+    await auth.login("user1", "pass")
+    await auth.login("user2", "pass")
+    auth.get_or_create_user("user1", nickname="用户1")
+    auth.get_or_create_user("user2", nickname="用户2")
+
+    room, err = room_state.create_room("测试房间", RoomType.PUBLIC, "user1", ["user1", "user2"])
     assert err is None
     assert room is not None
 
-    msg, err = await message_router.handle_send_message(uid1, room.id, "你好")
+    msg, err = await message_router.handle_send_message("user1", room.id, "你好")
     assert err is None
     assert msg is not None
     assert msg.content == "你好"
-    assert msg.sender_id == uid1
+    assert msg.sender_id == "user1"
     assert msg.room_id == room.id
 
     stored, has_more = history_store.get_messages(room.id)
@@ -114,25 +130,25 @@ async def test_send_message_success(auth, room_state, history_store, message_rou
 
 @pytest.mark.asyncio
 async def test_send_message_not_member(auth, room_state, message_router):
-    uid1 = "user1"
-    uid2 = "user2"
-    auth.get_or_create_user(uid1, nickname="用户1")
-    auth.get_or_create_user(uid2, nickname="用户2")
+    await auth.login("user1", "pass")
+    await auth.login("user2", "pass")
+    auth.get_or_create_user("user1", nickname="用户1")
+    auth.get_or_create_user("user2", nickname="用户2")
 
-    room, _ = room_state.create_room("房间", RoomType.PUBLIC, uid1, [uid1])
+    room, _ = room_state.create_room("房间", RoomType.PUBLIC, "user1", ["user1"])
 
-    msg, err = await message_router.handle_send_message(uid2, room.id, "hi")
+    msg, err = await message_router.handle_send_message("user2", room.id, "hi")
     assert msg is None
     assert "成员" in err
 
 
 @pytest.mark.asyncio
-async def test_send_message_censor(auth, room_state, history_store, message_router):
-    uid = "u1"
-    auth.get_or_create_user(uid, nickname="用户1")
-    room, _ = room_state.create_room("r", RoomType.PUBLIC, uid, [uid])
+async def test_send_message_censor(auth, room_state, history_store, message_router, censor):
+    await auth.login("u1", "pass")
+    auth.get_or_create_user("u1", nickname="用户1")
+    room, _ = room_state.create_room("r", RoomType.PUBLIC, "u1", ["u1"])
 
-    msg, _ = await message_router.handle_send_message(uid, room.id, "这里有违禁词哦")
+    msg, _ = await message_router.handle_send_message("u1", room.id, "这里有违禁词哦")
     assert msg is not None
     assert "违禁词" not in msg.content
     assert "***" in msg.content
@@ -140,42 +156,67 @@ async def test_send_message_censor(auth, room_state, history_store, message_rout
 
 @pytest.mark.asyncio
 async def test_at_mention(auth, room_state, message_router):
-    uid1 = "u1"
-    uid2 = "u2"
-    auth.get_or_create_user(uid1, nickname="小明")
-    auth.get_or_create_user(uid2, nickname="小红")
+    await auth.login("u1", "pass")
+    await auth.login("u2", "pass")
+    auth.get_or_create_user("u1", nickname="小明")
+    auth.get_or_create_user("u2", nickname="小红")
 
-    room, _ = room_state.create_room("r", RoomType.PUBLIC, uid1, [uid1, uid2])
+    room, _ = room_state.create_room("r", RoomType.PUBLIC, "u1", ["u1", "u2"])
 
-    msg, err = await message_router.handle_send_message(uid1, room.id, "@小红 你好")
+    msg, err = await message_router.handle_send_message("u1", room.id, "@小红 你好")
     assert err is None
     assert msg.type.value == "at_mention"
-    assert uid2 in msg.mentioned_user_ids
+    assert "u2" in msg.mentioned_user_ids
 
-    unread = message_router.get_unread_mentions(uid2)
+    unread = message_router.get_unread_mentions("u2")
     assert len(unread) == 1
     assert unread[0]["message_id"] == msg.id
 
-    message_router.ack_mentions(uid2, [msg.id])
-    assert len(message_router.get_unread_mentions(uid2)) == 0
+    message_router.ack_mentions("u2", [msg.id])
+    assert len(message_router.get_unread_mentions("u2")) == 0
+
+
+@pytest.mark.asyncio
+async def test_at_all(auth, room_state, message_router):
+    await auth.login("u1", "pass")
+    await auth.login("u2", "pass")
+    await auth.login("u3", "pass")
+    auth.get_or_create_user("u1", nickname="小明")
+    auth.get_or_create_user("u2", nickname="小红")
+    auth.get_or_create_user("u3", nickname="小刚")
+
+    room, _ = room_state.create_room("中文房间", RoomType.PUBLIC, "u1", ["u1", "u2", "u3"])
+
+    msg, err = await message_router.handle_send_message("u1", room.id, "@all 大家好")
+    assert err is None, f"@all 出错: {err}"
+    assert msg is not None
+    assert msg.type.value == "at_mention"
+    assert "u2" in msg.mentioned_user_ids
+    assert "u3" in msg.mentioned_user_ids
+    assert "u1" in msg.mentioned_user_ids
+
+    unread_u2 = message_router.get_unread_mentions("u2")
+    assert len(unread_u2) == 1
+    unread_u3 = message_router.get_unread_mentions("u3")
+    assert len(unread_u3) == 1
 
 
 @pytest.mark.asyncio
 async def test_join_leave_room(auth, room_state, message_router):
-    uid1 = "u1"
-    uid2 = "u2"
-    auth.get_or_create_user(uid1, "用户1")
-    auth.get_or_create_user(uid2, "用户2")
+    await auth.login("u1", "pass")
+    await auth.login("u2", "pass")
+    auth.get_or_create_user("u1", "用户1")
+    auth.get_or_create_user("u2", "用户2")
 
-    room, _ = room_state.create_room("r", RoomType.PUBLIC, uid1, [uid1])
+    room, _ = room_state.create_room("r", RoomType.PUBLIC, "u1", ["u1"])
 
-    ok, err = await message_router.handle_user_join_room(uid2, room.id)
+    ok, err = await message_router.handle_user_join_room("u2", room.id)
     assert ok, err
-    assert uid2 in room.member_ids
+    assert "u2" in room.member_ids
 
-    ok, err = await message_router.handle_user_leave_room(uid2, room.id)
+    ok, err = await message_router.handle_user_leave_room("u2", room.id)
     assert ok, err
-    assert uid2 not in room.member_ids
+    assert "u2" not in room.member_ids
 
 
 def test_snowflake_unique():
@@ -187,30 +228,30 @@ def test_snowflake_unique():
 
 @pytest.mark.asyncio
 async def test_direct_room(auth, room_state):
-    uid1 = "u1"
-    uid2 = "u2"
-    auth.get_or_create_user(uid1, "用户1")
-    auth.get_or_create_user(uid2, "用户2")
+    await auth.login("u1", "pass")
+    await auth.login("u2", "pass")
+    auth.get_or_create_user("u1", "用户1")
+    auth.get_or_create_user("u2", "用户2")
 
-    room, err = room_state.create_room("私聊", RoomType.DIRECT, uid1, [uid1, uid2])
+    room, err = room_state.create_room("私聊", RoomType.DIRECT, "u1", ["u1", "u2"])
     assert err is None
     assert room.type == RoomType.DIRECT
     assert len(room.member_ids) == 2
 
-    room2, err = room_state.create_room("私聊2", RoomType.DIRECT, uid2, [uid2, uid1])
+    room2, err = room_state.create_room("私聊2", RoomType.DIRECT, "u2", ["u2", "u1"])
     assert err is None
     assert room2.id == room.id
 
 
 @pytest.mark.asyncio
 async def test_history_pagination(auth, room_state, history_store, message_router):
-    uid = "u1"
-    auth.get_or_create_user(uid, "用户1")
-    room, _ = room_state.create_room("r", RoomType.PUBLIC, uid, [uid])
+    await auth.login("u1", "pass")
+    auth.get_or_create_user("u1", "用户1")
+    room, _ = room_state.create_room("r", RoomType.PUBLIC, "u1", ["u1"])
 
     msg_ids = []
     for i in range(10):
-        msg, _ = await message_router.handle_send_message(uid, room.id, f"msg{i}")
+        msg, _ = await message_router.handle_send_message("u1", room.id, f"msg{i}")
         msg_ids.append(msg.id)
 
     page1, has_more = history_store.get_messages(room.id, limit=5)
@@ -224,3 +265,31 @@ async def test_history_pagination(auth, room_state, history_store, message_route
     assert has_more is False
     assert page2[0].id == msg_ids[-6]
     assert page2[-1].id == msg_ids[0]
+
+
+@pytest.mark.asyncio
+async def test_user_persistence(auth):
+    await auth.login("alice", "mypass")
+    auth.get_or_create_user("alice", "爱丽丝")
+    await auth._save()
+
+    auth2 = AuthService()
+    user = auth2.get_user("alice")
+    assert user is not None
+    assert user.nickname == "爱丽丝"
+
+    token = await auth2.login("alice", "mypass")
+    assert token is not None
+
+    token_wrong = await auth2.login("alice", "wrong")
+    assert token_wrong is None
+
+
+def test_censor_file_created(censor):
+    import app.censor as cm
+    assert os.path.exists(cm.CENSOR_FILE)
+    censor2 = CensorService()
+    assert len(censor2._words) > 0
+    result = censor2.check("这里有违禁词")
+    assert "违禁词" not in result
+    assert "***" in result

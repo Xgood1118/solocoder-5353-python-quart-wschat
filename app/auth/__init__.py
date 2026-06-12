@@ -1,5 +1,9 @@
+from __future__ import annotations
+
 import os
 import time
+import json
+import hashlib
 from typing import Dict, Tuple, Optional
 
 import jwt
@@ -7,17 +11,43 @@ from quart import request, websocket
 from functools import wraps
 
 from ..models import User
+from ..storage import JsonStorage
 
 
 JWT_SECRET = os.environ.get("JWT_SECRET", "dev-secret-change-me")
 JWT_ALGORITHM = "HS256"
 TOKEN_EXPIRE_SECONDS = 30 * 60
 
+USERS_FILE = os.path.join("data", "users.json")
+
+
+def _hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
 
 class AuthService:
     def __init__(self):
         self._sessions: Dict[str, Tuple[str, int]] = {}
         self._users: Dict[str, User] = {}
+        self._passwords: Dict[str, str] = {}
+        self._storage = JsonStorage(USERS_FILE, {})
+        self._load()
+
+    def _load(self):
+        data = self._storage.load()
+        for uid, item in data.items():
+            self._users[uid] = User.from_dict(item["user"])
+            self._passwords[uid] = item.get("password_hash", "")
+
+    async def _save(self):
+        data = {}
+        for uid, user in self._users.items():
+            data[uid] = {
+                "user": user.to_dict(),
+                "password_hash": self._passwords.get(uid, ""),
+            }
+        self._storage.set(data)
+        await self._storage.flush()
 
     def _clean_expired(self):
         now = int(time.time())
@@ -25,10 +55,24 @@ class AuthService:
         for t in expired:
             self._sessions.pop(t, None)
 
-    def login(self, user_id: str, password: str) -> Optional[str]:
+    async def login(self, user_id: str, password: str) -> Optional[str]:
         if not user_id or not password:
             return None
         self._clean_expired()
+        password_hash = _hash_password(password)
+
+        if user_id in self._passwords:
+            if self._passwords[user_id] != password_hash:
+                return None
+        else:
+            self._passwords[user_id] = password_hash
+            if user_id not in self._users:
+                self._users[user_id] = User(
+                    id=user_id,
+                    nickname=f"用户{user_id}",
+                )
+            await self._save()
+
         now = int(time.time())
         payload = {
             "user_id": user_id,
@@ -37,11 +81,6 @@ class AuthService:
         token = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
         expire_at = now + TOKEN_EXPIRE_SECONDS
         self._sessions[token] = (user_id, expire_at)
-        if user_id not in self._users:
-            self._users[user_id] = User(
-                id=user_id,
-                nickname=f"用户{user_id}",
-            )
         return token
 
     def verify_token(self, token: str) -> Optional[str]:
@@ -61,6 +100,17 @@ class AuthService:
     def get_user(self, user_id: str) -> Optional[User]:
         return self._users.get(user_id)
 
+    async def update_user(self, user_id: str, nickname: str | None = None, avatar_url: str | None = None) -> Optional[User]:
+        user = self._users.get(user_id)
+        if not user:
+            return None
+        if nickname:
+            user.nickname = nickname
+        if avatar_url:
+            user.avatar_url = avatar_url
+        await self._save()
+        return user
+
     def get_or_create_user(self, user_id: str, nickname: str | None = None) -> User:
         if user_id in self._users:
             u = self._users[user_id]
@@ -69,6 +119,10 @@ class AuthService:
             return u
         u = User(id=user_id, nickname=nickname or f"用户{user_id}")
         self._users[user_id] = u
+        if user_id not in self._passwords:
+            self._passwords[user_id] = _hash_password("123456")
+        import asyncio
+        asyncio.ensure_future(self._save())
         return u
 
 
@@ -85,7 +139,6 @@ def get_auth_service() -> AuthService:
 def require_auth(f):
     @wraps(f)
     async def decorated(*args, **kwargs):
-        from quart import request, jsonify
         auth_header = request.headers.get("Authorization", "")
         if not auth_header.startswith("Bearer "):
             return {"code": 401, "msg": "未授权"}, 401

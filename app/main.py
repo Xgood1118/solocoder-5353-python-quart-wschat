@@ -59,7 +59,7 @@ async def login():
     password = data.get("password")
     if not user_id or not password:
         return {"code": 400, "msg": "user_id和password不能为空"}, 400
-    token = get_auth_service().login(user_id, password)
+    token = await get_auth_service().login(user_id, password)
     if not token:
         return {"code": 401, "msg": "登录失败"}, 401
     return {"code": 0, "msg": "ok", "data": {"token": token}}

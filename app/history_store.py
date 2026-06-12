@@ -4,7 +4,7 @@ import os
 import json
 import time
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Any
 
 from .models import Message
 from .storage import JsonStorage
@@ -35,20 +35,42 @@ class HistoryStore:
     def _load_all(self):
         if not os.path.exists(MESSAGES_DIR):
             return
+        room_files: Dict[str, List[str]] = {}
         for fname in os.listdir(MESSAGES_DIR):
-            if not fname.endswith(".json") or "." in fname[:-5]:
+            if not fname.endswith(".json"):
                 continue
-            room_id = fname[:-5]
-            self._load_room(room_id)
+            parts = fname[:-5].split(".")
+            room_id = parts[0]
+            room_files.setdefault(room_id, []).append(fname)
+        for room_id, files in room_files.items():
+            files.sort()
+            self._load_room(room_id, files)
 
-    def _load_room(self, room_id: str):
-        storage = self._get_storage(room_id)
-        data = storage.load()
-        messages = [Message.from_dict(item) for item in data]
-        self._messages[room_id] = messages
+    def _read_json_file(self, path: str) -> List[Dict[str, Any]]:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, IOError):
+            return []
+
+    def _load_room(self, room_id: str, files: List[str]):
+        all_messages: List[Message] = []
+        for fname in files:
+            path = os.path.join(MESSAGES_DIR, fname)
+            data = self._read_json_file(path)
+            for item in data:
+                try:
+                    all_messages.append(Message.from_dict(item))
+                except Exception:
+                    continue
+        all_messages.sort(key=lambda m: m.id)
+        self._messages[room_id] = all_messages
         self._msg_index[room_id] = {
-            msg.id: idx for idx, msg in enumerate(messages)
+            msg.id: idx for idx, msg in enumerate(all_messages)
         }
+        if files and files[-1] == f"{room_id}.json":
+            storage = self._get_storage(room_id)
+            storage.load()
 
     async def _save_room(self, room_id: str):
         messages = self._messages.get(room_id, [])
